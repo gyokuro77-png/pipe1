@@ -6,7 +6,7 @@ const $modalRoot = document.getElementById("modalRoot");
 const state = {
   items: [],
   locations: [],
-  masters: { pipe_type: [], fitting_shape: [], diameter: [] },
+  masters: { pipe_type: [], fitting_shape: [], diameter: [], operator: [] },
   filters: { category: "", location_id: "", q: "", low_stock: false },
   photoAiAvailable: false,
 };
@@ -46,19 +46,38 @@ function setOperator(name) {
 
 // ---------------- 初期ロード ----------------
 async function loadAll() {
-  const [locations, pipeTypes, fittingShapes, diameters, health] = await Promise.all([
+  const [locations, pipeTypes, fittingShapes, diameters, operators, health] = await Promise.all([
     apiGet("/api/locations"),
     apiGet("/api/master/pipe_type"),
     apiGet("/api/master/fitting_shape"),
     apiGet("/api/master/diameter"),
+    apiGet("/api/master/operator"),
     apiGet("/api/health"),
   ]);
   state.locations = locations;
   state.masters.pipe_type = pipeTypes.map((o) => o.value);
   state.masters.fitting_shape = fittingShapes.map((o) => o.value);
   state.masters.diameter = diameters.map((o) => o.value);
+  state.masters.operator = operators.map((o) => o.value);
   state.photoAiAvailable = health.photo_ai_available;
   await loadItems();
+}
+
+function operatorDatalistHtml(id) {
+  return `<datalist id="${id}">${state.masters.operator.map((v) => `<option value="${esc(v)}">`).join("")}</datalist>`;
+}
+
+async function refreshMasters() {
+  const [pipeTypes, fittingShapes, diameters, operators] = await Promise.all([
+    apiGet("/api/master/pipe_type"),
+    apiGet("/api/master/fitting_shape"),
+    apiGet("/api/master/diameter"),
+    apiGet("/api/master/operator"),
+  ]);
+  state.masters.pipe_type = pipeTypes.map((o) => o.value);
+  state.masters.fitting_shape = fittingShapes.map((o) => o.value);
+  state.masters.diameter = diameters.map((o) => o.value);
+  state.masters.operator = operators.map((o) => o.value);
 }
 
 async function loadItems() {
@@ -175,6 +194,44 @@ document.addEventListener("click", (e) => {
     openTxModal(findItem(id), "add");
   } else if (action === "open-detail") {
     openItemDetail(findItem(id));
+  } else if (action === "back-to-main") {
+    loadItems();
+  } else if (action === "add-master") {
+    const kind = t.dataset.kind;
+    const input = document.getElementById("new-" + kind);
+    const value = input.value.trim();
+    if (!value) return;
+    apiPost(`/api/master/${kind}`, { value })
+      .then(async () => {
+        toast("追加しました");
+        await refreshMasters();
+        await openSettingsPage();
+      })
+      .catch((err) => toast(err.message, true));
+  } else if (action === "rename-master") {
+    const kind = t.dataset.kind;
+    const idv = t.dataset.id;
+    const oldVal = t.dataset.value;
+    const newVal = prompt("新しい値を入力してください", oldVal);
+    if (!newVal || !newVal.trim() || newVal === oldVal) return;
+    apiPut(`/api/master/${kind}/${idv}`, { value: newVal.trim() })
+      .then(async () => {
+        toast("更新しました");
+        await refreshMasters();
+        await openSettingsPage();
+      })
+      .catch((err) => toast(err.message, true));
+  } else if (action === "del-master") {
+    const kind = t.dataset.kind;
+    const idv = t.dataset.id;
+    if (!confirm("削除しますか？（既存の在庫データの表示には影響しません）")) return;
+    apiDel(`/api/master/${kind}/${idv}`)
+      .then(async () => {
+        toast("削除しました");
+        await refreshMasters();
+        await openSettingsPage();
+      })
+      .catch((err) => toast(err.message, true));
   }
 });
 
@@ -184,6 +241,7 @@ function findItem(id) {
 
 document.getElementById("navHome").addEventListener("click", () => loadItems());
 document.getElementById("btnLocations").addEventListener("click", openLocationsModal);
+document.getElementById("btnSettings").addEventListener("click", openSettingsPage);
 document.getElementById("fabAdd").addEventListener("click", openFabChoiceModal);
 
 // ---------------- 数量変更モーダル(使用/追加) ----------------
@@ -215,7 +273,8 @@ function openTxModal(item, type) {
             </div>
             <div class="mb-3">
               <label class="form-label">担当者名</label>
-              <input type="text" class="form-control" id="txOperator" value="${esc(getOperator())}" placeholder="例: 山田">
+              <input type="text" class="form-control" id="txOperator" list="txOperatorList" value="${esc(getOperator())}" placeholder="例: 山田（リストから選択、または新しい名前を入力）">
+              ${operatorDatalistHtml("txOperatorList")}
             </div>
             <div class="mb-2">
               <label class="form-label">メモ（任意）</label>
@@ -512,6 +571,11 @@ function openManualForm() {
               <label class="form-label">単位</label>
               <input type="text" class="form-control" id="specUnit" value="本">
             </div>
+            <div class="mb-3">
+              <label class="form-label">担当者名（任意）</label>
+              <input type="text" class="form-control" id="specOperator" list="manualOperatorList" value="${esc(getOperator())}" placeholder="リストから選択、または新しい名前を入力">
+              ${operatorDatalistHtml("manualOperatorList")}
+            </div>
             <div class="mb-2">
               <label class="form-label">メモ（任意）</label>
               <input type="text" class="form-control" id="specNote">
@@ -529,6 +593,7 @@ function openManualForm() {
   document.getElementById("manualSubmit").addEventListener("click", async () => {
     const $err = document.getElementById("manualError");
     $err.textContent = "";
+    const operator = document.getElementById("specOperator").value.trim();
     const payload = {
       category: currentCategory(),
       pipe_type: document.getElementById("specPipeType").value.trim(),
@@ -538,9 +603,10 @@ function openManualForm() {
       unit: document.getElementById("specUnit").value.trim() || "本",
       initial_stock: parseInt(document.getElementById("specInitialStock").value || "0"),
       note: document.getElementById("specNote").value.trim(),
-      operator: getOperator(),
+      operator: operator,
     };
     try {
+      setOperator(operator);
       await apiPost("/api/items", payload);
       bootstrap.Modal.getInstance(document.getElementById("manualModal")).hide();
       toast("品目を登録しました");
@@ -630,7 +696,8 @@ function renderPhotoConfirmForm(guess) {
     </div>
     <div class="mb-3">
       <label class="form-label">担当者名</label>
-      <input type="text" class="form-control" id="photoOperator" value="${esc(getOperator())}">
+      <input type="text" class="form-control" id="photoOperator" list="photoOperatorList" value="${esc(getOperator())}" placeholder="リストから選択、または新しい名前を入力">
+      ${operatorDatalistHtml("photoOperatorList")}
     </div>
     <div class="mb-2">
       <label class="form-label">メモ（任意）</label>
@@ -681,6 +748,151 @@ function renderPhotoConfirmForm(guess) {
       $err.textContent = e.message;
     }
   });
+}
+
+// ---------------- 設定ページ ----------------
+async function openSettingsPage() {
+  let backupStatus = { available: false, last_backup: null };
+  try {
+    backupStatus = await apiGet("/api/backup/status");
+  } catch (e) {
+    // バックアップ機能自体が無効でも設定ページは表示する
+  }
+
+  const masterCard = (title, kind, values) => `
+    <div class="settings-card">
+      <h6>${esc(title)}</h6>
+      <div class="input-group input-group-sm mb-2">
+        <input type="text" class="form-control" id="new-${kind}" placeholder="新しい値を追加">
+        <button class="btn btn-outline-primary" data-action="add-master" data-kind="${kind}">追加</button>
+      </div>
+      <ul class="list-group list-group-flush">
+        ${
+          values.length
+            ? values
+                .map(
+                  (o) => `
+          <li class="list-group-item d-flex justify-content-between align-items-center px-0">
+            <span>${esc(o.value)}</span>
+            <span>
+              <button class="btn btn-sm btn-link" data-action="rename-master" data-kind="${kind}" data-id="${o.id}" data-value="${esc(o.value)}">編集</button>
+              <button class="btn btn-sm btn-link text-danger" data-action="del-master" data-kind="${kind}" data-id="${o.id}">削除</button>
+            </span>
+          </li>`
+                )
+                .join("")
+            : `<li class="list-group-item px-0 text-muted small">未登録</li>`
+        }
+      </ul>
+    </div>`;
+
+  const [pipeTypeOpts, fittingShapeOpts, diameterOpts, operatorOpts] = await Promise.all([
+    apiGet("/api/master/pipe_type"),
+    apiGet("/api/master/fitting_shape"),
+    apiGet("/api/master/diameter"),
+    apiGet("/api/master/operator"),
+  ]);
+  // 取得したマスタで一覧画面用のstate.mastersも最新化しておく（二重取得を避ける）
+  state.masters.pipe_type = pipeTypeOpts.map((o) => o.value);
+  state.masters.fitting_shape = fittingShapeOpts.map((o) => o.value);
+  state.masters.diameter = diameterOpts.map((o) => o.value);
+  state.masters.operator = operatorOpts.map((o) => o.value);
+
+  $app.innerHTML = `
+    <div class="d-flex align-items-center justify-content-between my-3">
+      <h5 class="mb-0">⚙ 設定</h5>
+      <button class="btn btn-sm btn-outline-secondary" data-action="back-to-main">← 在庫一覧に戻る</button>
+    </div>
+
+    <div class="section-title">選択リストの編集（管種・継手種・口径・担当者）</div>
+    <div class="row g-3">
+      <div class="col-md-6">${masterCard("管種", "pipe_type", pipeTypeOpts)}</div>
+      <div class="col-md-6">${masterCard("継手種", "fitting_shape", fittingShapeOpts)}</div>
+      <div class="col-md-6">${masterCard("口径", "diameter", diameterOpts)}</div>
+      <div class="col-md-6">${masterCard("担当者", "operator", operatorOpts)}</div>
+    </div>
+
+    <div class="section-title mt-4">CSV連携（Excel）</div>
+    <div class="settings-card">
+      <div class="d-grid gap-2 d-md-flex mb-3">
+        <a class="btn btn-outline-primary" href="/api/export/items.csv">在庫一覧をCSVダウンロード</a>
+        <a class="btn btn-outline-primary" href="/api/export/transactions.csv">使用/追加履歴をCSVダウンロード</a>
+      </div>
+      <hr>
+      <label class="form-label">CSVから在庫を一括登録・更新</label>
+      <div class="input-group mb-2">
+        <input type="file" class="form-control" id="csvImportFile" accept=".csv">
+        <button class="btn btn-primary" id="csvImportBtn">取り込む</button>
+      </div>
+      <div class="small text-muted mb-2">
+        列: category(pipe/fitting), pipe_type, fitting_shape, diameter, location, stock, unit, min_stock, note。
+        stock列の数値でその品目の在庫数を上書きし、差分は使用/追加履歴に自動で記録されます。
+      </div>
+      <div id="csvImportResult"></div>
+    </div>
+
+    <div class="section-title mt-4">Google Driveバックアップ</div>
+    <div class="settings-card">
+      <div class="mb-2">
+        状態:
+        <span class="badge ${backupStatus.available ? "bg-success" : "bg-secondary"}">
+          ${backupStatus.available ? "設定済み" : "未設定"}
+        </span>
+      </div>
+      <div class="small text-muted mb-2">
+        ${
+          backupStatus.last_backup
+            ? "前回: " +
+              new Date(backupStatus.last_backup.created_at).toLocaleString("ja-JP") +
+              "（" + (backupStatus.last_backup.status === "success" ? "成功" : "失敗") + "）"
+            : "バックアップ履歴はまだありません"
+        }
+      </div>
+      <button class="btn btn-outline-success" id="runBackupBtn" ${backupStatus.available ? "" : "disabled"}>今すぐバックアップ</button>
+      ${
+        !backupStatus.available
+          ? `<div class="small text-muted mt-2">GOOGLE_SERVICE_ACCOUNT_JSON と GOOGLE_DRIVE_FOLDER_ID を環境変数に設定すると利用できます（READMEを参照）。</div>`
+          : ""
+      }
+    </div>
+  `;
+
+  document.getElementById("csvImportBtn").addEventListener("click", async () => {
+    const fileInput = document.getElementById("csvImportFile");
+    const $result = document.getElementById("csvImportResult");
+    if (!fileInput.files[0]) {
+      $result.innerHTML = `<div class="text-danger small">ファイルを選択してください</div>`;
+      return;
+    }
+    const fd = new FormData();
+    fd.append("file", fileInput.files[0]);
+    fd.append("operator", getOperator());
+    $result.innerHTML = `<div class="text-muted small">取り込み中...</div>`;
+    try {
+      const res = await api("/api/import/items", { method: "POST", body: fd });
+      const errHtml = res.errors && res.errors.length ? "<br>" + res.errors.map(esc).join("<br>") : "";
+      $result.innerHTML = `<div class="alert alert-success small">新規 ${res.created}件 / 更新 ${res.updated}件${errHtml}</div>`;
+      toast("CSVを取り込みました");
+      await loadAll();
+    } catch (e) {
+      $result.innerHTML = `<div class="alert alert-danger small">${esc(e.message)}</div>`;
+    }
+  });
+
+  const runBackupBtn = document.getElementById("runBackupBtn");
+  if (runBackupBtn) {
+    runBackupBtn.addEventListener("click", async () => {
+      runBackupBtn.disabled = true;
+      runBackupBtn.textContent = "実行中...";
+      try {
+        await apiPost("/api/backup/run", {});
+        toast("バックアップが完了しました");
+      } catch (e) {
+        toast(e.message, true);
+      }
+      await openSettingsPage();
+    });
+  }
 }
 
 // ---------------- 起動 ----------------

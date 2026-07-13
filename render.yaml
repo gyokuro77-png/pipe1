@@ -32,6 +32,12 @@ services:
         sync: false   # Neonなど外部の無料Postgresの接続文字列をダッシュボードで手動設定
       - key: ANTHROPIC_API_KEY
         sync: false   # 写真自動判定を使わない場合は未設定のままでOK
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false   # Google Driveバックアップを使う場合のみ設定（README参照）
+      - key: GOOGLE_DRIVE_FOLDER_ID
+        sync: false   # 同上
+      - key: BACKUP_API_TOKEN
+        sync: false   # 外部cronからPOST /api/backup/runを叩く場合の認証トークン（任意）
 
 # --- もしRender単体で完結させたい（Neonを使わない）場合はこちら ---
 # 下記のようにdiskを追加し、DATABASE_URLは設定しない（SQLiteが使われる）構成も可能ですが、

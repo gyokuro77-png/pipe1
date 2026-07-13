@@ -2,15 +2,22 @@
 配管材料（パイプ・継手）在庫管理Webアプリ
 Flask + SQLAlchemy によるバックエンド。社員間で共有して使うことを想定。
 """
+import csv
 import io
 import os
+import threading
+import time as time_module
 import uuid
-from datetime import datetime
+import zipfile
+from datetime import datetime, timedelta
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory
 
-from models import db, Location, Item, Transaction, MasterOption, seed_defaults
+from models import db, Location, Item, Transaction, MasterOption, BackupLog, seed_defaults
+import backup
 import vision
+
+MASTER_KINDS = ("pipe_type", "fitting_shape", "diameter", "operator")
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 # instance/ 配下にDBと写真をまとめておくことで、永続ディスクを使う場合は
@@ -49,6 +56,42 @@ def _shrink_image(raw_bytes: bytes):
         return raw_bytes, None, None
 
 
+def _maybe_start_backup_scheduler(app):
+    """常時起動しているサーバー（自宅サーバー/Docker/有料プランなど）向けの簡易自動バックアップ。
+
+    無料プランのようにアイドル時にスリープするホスティングでは、このスレッドはスリープ中
+    動かないため確実には動作しない。その場合は外部のcronサービス（cron-job.orgなど）から
+    POST /api/backup/run を定期的に叩く方式を推奨する（README参照）。
+    AUTO_BACKUP_SCHEDULE=1 かつ Google Drive設定が揃っている場合のみ有効。
+    """
+    if os.environ.get("AUTO_BACKUP_SCHEDULE") != "1":
+        return
+    if not backup.is_available():
+        return
+
+    target_hour = int(os.environ.get("BACKUP_HOUR_JST", "3"))
+
+    def loop():
+        last_run_date = None
+        while True:
+            time_module.sleep(300)  # 5分ごとにチェック
+            now_jst = datetime.utcnow() + timedelta(hours=9)
+            if now_jst.hour == target_hour and last_run_date != now_jst.date():
+                with app.app_context():
+                    try:
+                        zip_bytes = app._build_backup_zip()
+                        filename = "pipe_inventory_backup_" + now_jst.strftime("%Y%m%d_%H%M%S") + ".zip"
+                        file_id = backup.upload_backup(zip_bytes, filename)
+                        db.session.add(BackupLog(filename=filename, status="success", message="自動バックアップ: " + str(file_id)))
+                        db.session.commit()
+                    except Exception as e:
+                        db.session.add(BackupLog(filename=None, status="error", message="自動バックアップ失敗: " + str(e)))
+                        db.session.commit()
+                last_run_date = now_jst.date()
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
 def create_app():
     app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
 
@@ -68,6 +111,7 @@ def create_app():
         seed_defaults()
 
     register_routes(app)
+    _maybe_start_backup_scheduler(app)
     return app
 
 
@@ -134,7 +178,7 @@ def register_routes(app):
 
     @app.route("/api/master/<kind>", methods=["POST"])
     def add_master(kind):
-        if kind not in ("pipe_type", "fitting_shape", "diameter"):
+        if kind not in MASTER_KINDS:
             return jsonify({"error": "不正な種別です"}), 400
         data = request.get_json(force=True)
         value = (data.get("value") or "").strip()
@@ -147,6 +191,45 @@ def register_routes(app):
         db.session.add(opt)
         db.session.commit()
         return jsonify(opt.to_dict()), 201
+
+    @app.route("/api/master/<kind>/<int:opt_id>", methods=["PUT"])
+    def rename_master(kind, opt_id):
+        if kind not in MASTER_KINDS:
+            return jsonify({"error": "不正な種別です"}), 400
+        opt = MasterOption.query.get_or_404(opt_id)
+        data = request.get_json(force=True)
+        new_value = (data.get("value") or "").strip()
+        if not new_value:
+            return jsonify({"error": "値を入力してください"}), 400
+        old_value = opt.value
+        if new_value == old_value:
+            return jsonify(opt.to_dict())
+        if MasterOption.query.filter_by(kind=kind, value=new_value).first():
+            return jsonify({"error": "同じ値が既に存在します"}), 400
+
+        opt.value = new_value
+
+        # 既存データにも反映（在庫品目・履歴はマスタとFK連携していないテキスト保持のため）
+        if kind == "pipe_type":
+            Item.query.filter_by(pipe_type=old_value).update({"pipe_type": new_value})
+        elif kind == "diameter":
+            Item.query.filter_by(diameter=old_value).update({"diameter": new_value})
+        elif kind == "fitting_shape":
+            Item.query.filter_by(fitting_shape=old_value).update({"fitting_shape": new_value})
+        elif kind == "operator":
+            Transaction.query.filter_by(operator=old_value).update({"operator": new_value})
+
+        db.session.commit()
+        return jsonify(opt.to_dict())
+
+    @app.route("/api/master/<kind>/<int:opt_id>", methods=["DELETE"])
+    def delete_master(kind, opt_id):
+        if kind not in MASTER_KINDS:
+            return jsonify({"error": "不正な種別です"}), 400
+        opt = MasterOption.query.get_or_404(opt_id)
+        db.session.delete(opt)
+        db.session.commit()
+        return jsonify({"ok": True})
 
     # ---------- 品目(Item) ----------
     @app.route("/api/items", methods=["GET"])
@@ -243,12 +326,15 @@ def register_routes(app):
             return jsonify({"error": str(e)}), 400
         # 初期在庫数が指定されていれば加算
         initial_stock = data.get("initial_stock")
+        operator = (data.get("operator") or "").strip() or None
         if initial_stock:
             item.stock += int(initial_stock)
             db.session.add(Transaction(
                 item_id=item.id, type="add", quantity=int(initial_stock),
-                operator=data.get("operator"), note="新規登録"
+                operator=operator, note="新規登録"
             ))
+        if operator and not MasterOption.query.filter_by(kind="operator", value=operator).first():
+            db.session.add(MasterOption(kind="operator", value=operator, sort_order=9999))
         db.session.commit()
         return jsonify(item.to_dict()), 201
 
@@ -290,14 +376,21 @@ def register_routes(app):
         if ttype == "use" and item.stock - quantity < 0:
             return jsonify({"error": "在庫が不足しています（現在庫: " + str(item.stock) + "）"}), 400
 
+        operator = (data.get("operator") or "").strip() or None
+
         item.stock += quantity if ttype == "add" else -quantity
         item.updated_at = datetime.utcnow()
         tx = Transaction(
             item_id=item.id, type=ttype, quantity=quantity,
-            operator=data.get("operator"), note=data.get("note"),
+            operator=operator, note=data.get("note"),
             photo_path=data.get("photo_path"),
         )
         db.session.add(tx)
+
+        # 担当者名を管種・口径などと同様にマスタへ自動登録（次回から候補に出る）
+        if operator and not MasterOption.query.filter_by(kind="operator", value=operator).first():
+            db.session.add(MasterOption(kind="operator", value=operator, sort_order=9999))
+
         db.session.commit()
         return jsonify({"item": item.to_dict(), "transaction": tx.to_dict()}), 201
 
@@ -311,6 +404,223 @@ def register_routes(app):
             d["item_display_name"] = t.item.display_name() if t.item else None
             result.append(d)
         return jsonify(result)
+
+    # ---------- CSV入出力（Excel連携） ----------
+    ITEMS_CSV_FIELDS = [
+        "category", "category_label", "pipe_type", "fitting_shape", "diameter",
+        "location", "stock", "unit", "min_stock", "note",
+    ]
+    TX_CSV_FIELDS = ["created_at", "type", "type_label", "item_display_name", "quantity", "operator", "note"]
+    LOCATIONS_CSV_FIELDS = ["name", "note"]
+    MASTER_CSV_FIELDS = ["kind", "value"]
+
+    def _csv_bytes(rows, fieldnames):
+        """Excelで文字化けしないようUTF-8 BOM付きでCSVバイト列を作る"""
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(r)
+        return buf.getvalue().encode("utf-8-sig")
+
+    def _items_csv_rows():
+        items = Item.query.order_by(Item.category, Item.pipe_type, Item.diameter).all()
+        rows = []
+        for i in items:
+            rows.append({
+                "category": i.category,
+                "category_label": "パイプ" if i.category == "pipe" else "継手",
+                "pipe_type": i.pipe_type,
+                "fitting_shape": i.fitting_shape or "",
+                "diameter": i.diameter,
+                "location": i.location.name if i.location else "",
+                "stock": i.stock,
+                "unit": i.unit or "",
+                "min_stock": i.min_stock if i.min_stock is not None else "",
+                "note": i.note or "",
+            })
+        return rows
+
+    def _transactions_csv_rows(limit=None):
+        q = Transaction.query.order_by(Transaction.created_at.desc())
+        if limit:
+            q = q.limit(limit)
+        rows = []
+        for t in q.all():
+            rows.append({
+                "created_at": t.created_at.strftime("%Y-%m-%d %H:%M:%S") if t.created_at else "",
+                "type": t.type,
+                "type_label": "使用" if t.type == "use" else "追加",
+                "item_display_name": t.item.display_name() if t.item else "",
+                "quantity": t.quantity,
+                "operator": t.operator or "",
+                "note": t.note or "",
+            })
+        return rows
+
+    def _locations_csv_rows():
+        return [{"name": l.name, "note": l.note or ""} for l in Location.query.order_by(Location.name).all()]
+
+    def _master_csv_rows():
+        opts = MasterOption.query.order_by(MasterOption.kind, MasterOption.sort_order, MasterOption.value).all()
+        return [{"kind": o.kind, "value": o.value} for o in opts]
+
+    @app.route("/api/export/items.csv")
+    def export_items_csv():
+        data = _csv_bytes(_items_csv_rows(), ITEMS_CSV_FIELDS)
+        return Response(data, mimetype="text/csv", headers={
+            "Content-Disposition": "attachment; filename=inventory_items.csv"
+        })
+
+    @app.route("/api/export/transactions.csv")
+    def export_transactions_csv():
+        data = _csv_bytes(_transactions_csv_rows(), TX_CSV_FIELDS)
+        return Response(data, mimetype="text/csv", headers={
+            "Content-Disposition": "attachment; filename=inventory_transactions.csv"
+        })
+
+    @app.route("/api/import/items", methods=["POST"])
+    def import_items_csv():
+        if "file" not in request.files:
+            return jsonify({"error": "CSVファイルがありません"}), 400
+        raw = request.files["file"].read()
+
+        text = None
+        for enc in ("utf-8-sig", "utf-8", "cp932", "shift_jis"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            return jsonify({"error": "文字コードを判定できませんでした（UTF-8またはShift-JISで保存してください）"}), 400
+
+        reader = csv.DictReader(io.StringIO(text))
+        required = {"category", "pipe_type", "diameter", "stock"}
+        if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
+            return jsonify({"error": "CSVには最低限 " + ", ".join(sorted(required)) + " 列が必要です"}), 400
+
+        operator = (request.form.get("operator") or "").strip() or "CSVインポート"
+        created, updated, errors = 0, 0, []
+
+        for idx, row in enumerate(reader, start=2):  # 1行目はヘッダー
+            try:
+                category = (row.get("category") or "").strip()
+                if category not in ("pipe", "fitting"):
+                    raise ValueError("categoryはpipeかfittingを指定してください")
+                pipe_type = (row.get("pipe_type") or "").strip()
+                fitting_shape = (row.get("fitting_shape") or "").strip() or None
+                diameter = (row.get("diameter") or "").strip()
+                if not pipe_type or not diameter:
+                    raise ValueError("pipe_typeとdiameterは必須です")
+                if category == "fitting" and not fitting_shape:
+                    raise ValueError("継手にはfitting_shapeが必要です")
+
+                loc_name = (row.get("location") or "").strip()
+                location_id = None
+                if loc_name:
+                    loc = Location.query.filter_by(name=loc_name).first()
+                    if not loc:
+                        loc = Location(name=loc_name)
+                        db.session.add(loc)
+                        db.session.flush()
+                    location_id = loc.id
+
+                q = Item.query.filter_by(category=category, pipe_type=pipe_type, diameter=diameter, location_id=location_id)
+                q = q.filter_by(fitting_shape=fitting_shape) if category == "fitting" else q.filter(Item.fitting_shape.is_(None))
+                item = q.first()
+
+                stock_raw = (row.get("stock") or "0").strip()
+                new_stock = int(float(stock_raw)) if stock_raw else 0
+
+                if item is None:
+                    item = Item(
+                        category=category,
+                        pipe_type=pipe_type,
+                        fitting_shape=fitting_shape if category == "fitting" else None,
+                        diameter=diameter,
+                        location_id=location_id,
+                        unit=(row.get("unit") or "").strip() or ("本" if category == "pipe" else "個"),
+                        stock=0,
+                        note=(row.get("note") or "").strip() or None,
+                    )
+                    min_stock_raw = (row.get("min_stock") or "").strip()
+                    item.min_stock = int(float(min_stock_raw)) if min_stock_raw else None
+                    db.session.add(item)
+                    db.session.flush()
+                    created += 1
+                    for kind, val in (("pipe_type", pipe_type), ("diameter", diameter), ("fitting_shape", fitting_shape)):
+                        if val and not MasterOption.query.filter_by(kind=kind, value=val).first():
+                            db.session.add(MasterOption(kind=kind, value=val, sort_order=9999))
+                else:
+                    updated += 1
+                    note_val = (row.get("note") or "").strip()
+                    if note_val:
+                        item.note = note_val
+                    unit_val = (row.get("unit") or "").strip()
+                    if unit_val:
+                        item.unit = unit_val
+                    min_stock_raw = (row.get("min_stock") or "").strip()
+                    if min_stock_raw:
+                        item.min_stock = int(float(min_stock_raw))
+
+                delta = new_stock - item.stock
+                if delta != 0:
+                    db.session.add(Transaction(
+                        item_id=item.id, type="add" if delta > 0 else "use",
+                        quantity=abs(delta), operator=operator, note="CSVインポートによる在庫調整",
+                    ))
+                    item.stock = new_stock
+                item.updated_at = datetime.utcnow()
+            except Exception as e:
+                errors.append(str(idx) + "行目: " + str(e))
+                continue
+
+        if operator and not MasterOption.query.filter_by(kind="operator", value=operator).first():
+            db.session.add(MasterOption(kind="operator", value=operator, sort_order=9999))
+
+        db.session.commit()
+        return jsonify({"created": created, "updated": updated, "errors": errors})
+
+    # ---------- Google Driveバックアップ ----------
+    def _build_backup_zip():
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("items.csv", _csv_bytes(_items_csv_rows(), ITEMS_CSV_FIELDS))
+            zf.writestr("transactions.csv", _csv_bytes(_transactions_csv_rows(), TX_CSV_FIELDS))
+            zf.writestr("locations.csv", _csv_bytes(_locations_csv_rows(), LOCATIONS_CSV_FIELDS))
+            zf.writestr("master_options.csv", _csv_bytes(_master_csv_rows(), MASTER_CSV_FIELDS))
+        return buf.getvalue()
+
+    # 内蔵スケジューラ（_maybe_start_backup_scheduler）からも同じzip生成ロジックを使えるようにする
+    app._build_backup_zip = _build_backup_zip
+
+    @app.route("/api/backup/status")
+    def backup_status():
+        last = BackupLog.query.order_by(BackupLog.created_at.desc()).first()
+        return jsonify({
+            "available": backup.is_available(),
+            "last_backup": last.to_dict() if last else None,
+        })
+
+    @app.route("/api/backup/run", methods=["POST"])
+    def backup_run():
+        required_token = os.environ.get("BACKUP_API_TOKEN")
+        if required_token and request.headers.get("X-Backup-Token") != required_token:
+            return jsonify({"error": "認証に失敗しました"}), 403
+        if not backup.is_available():
+            return jsonify({"error": "Google Driveバックアップが設定されていません（GOOGLE_SERVICE_ACCOUNT_JSON / GOOGLE_DRIVE_FOLDER_ID）"}), 400
+        try:
+            zip_bytes = _build_backup_zip()
+            filename = "pipe_inventory_backup_" + datetime.utcnow().strftime("%Y%m%d_%H%M%S") + ".zip"
+            file_id = backup.upload_backup(zip_bytes, filename)
+            db.session.add(BackupLog(filename=filename, status="success", message="Drive file id: " + str(file_id)))
+            db.session.commit()
+            return jsonify({"ok": True, "filename": filename, "drive_file_id": file_id})
+        except Exception as e:
+            db.session.add(BackupLog(filename=None, status="error", message=str(e)))
+            db.session.commit()
+            return jsonify({"error": "バックアップに失敗しました: " + str(e)}), 500
 
     # ---------- 写真アップロード & AI判定 ----------
     @app.route("/api/photo/analyze", methods=["POST"])

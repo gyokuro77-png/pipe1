@@ -28,11 +28,11 @@ class Location(db.Model):
 
 
 class MasterOption(db.Model):
-    """管種・継手種・口径などの選択肢マスタ（ユーザーが追加可能）"""
+    """管種・継手種・口径・担当者などの選択肢マスタ（ユーザーが追加可能）"""
     __tablename__ = "master_options"
 
     id = db.Column(db.Integer, primary_key=True)
-    kind = db.Column(db.String(30), nullable=False)  # 'pipe_type' | 'fitting_shape' | 'diameter'
+    kind = db.Column(db.String(30), nullable=False)  # 'pipe_type' | 'fitting_shape' | 'diameter' | 'operator'
     value = db.Column(db.String(50), nullable=False)
     sort_order = db.Column(db.Integer, default=0)
 
@@ -121,6 +121,26 @@ class Transaction(db.Model):
         }
 
 
+class BackupLog(db.Model):
+    """Google Driveバックアップの実行履歴"""
+    __tablename__ = "backup_logs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    filename = db.Column(db.String(255))
+    status = db.Column(db.String(20))  # 'success' | 'error'
+    message = db.Column(db.String(500))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "filename": self.filename,
+            "status": self.status,
+            "message": self.message,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
 DEFAULT_MASTER_OPTIONS = {
     "pipe_type": ["VP", "VU", "HIVP", "HT", "SGP", "PE", "SUS"],
     "fitting_shape": [
@@ -131,6 +151,8 @@ DEFAULT_MASTER_OPTIONS = {
         "13A", "20A", "25A", "30A", "40A", "50A", "65A", "75A",
         "100A", "125A", "150A", "200A",
     ],
+    # 担当者は空リストからスタートし、実際に使われた名前が自動で追加されていく
+    "operator": [],
 }
 
 
