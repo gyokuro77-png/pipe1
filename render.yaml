@@ -1,0 +1,43 @@
+# Render.com へ「完全無料」でデプロイするための設定例。
+# Render ダッシュボードで「New +」→「Blueprint」→ このリポジトリを指定すると、
+# 以下の設定でWebサービスが自動作成されます。
+#
+# 【この構成のポイント（2026年時点の料金前提）】
+# - plan: free … Webサービス自体は無料（512MB RAM/0.1CPU）。15分操作がないとスリープし、
+#   次のアクセス時に起動待ち（数十秒〜1分程度）が発生しますが、費用は$0のままです。
+# - 永続ディスク(disk)はRenderではプランに関わらず有料（$0.25/GB/月）なので、あえて設定していません。
+#   その代わりデータベースは Neon(https://neon.tech) の無料Postgres（0.5GB, 期限なし, カード登録不要）
+#   を使う想定で DATABASE_URL を外部から差し込みます。これでRender側の費用は完全に$0にできます。
+# - 写真ファイルはこの構成では「一時利用のみ」（インスタンス再起動で消える）という割り切りです。
+#   写真自体を長期保存したい場合は、別途 有料の永続ディスク（$0.25/GB/月〜）を追加してください。
+#
+# 【セットアップ手順】
+# 1. https://neon.tech で無料アカウント作成 → プロジェクト作成 → 接続文字列(postgresql://...)をコピー
+# 2. Renderのダッシュボードでこのサービスの Environment 画面を開き、
+#    DATABASE_URL にコピーした接続文字列を貼り付ける（sslmode=require が付いていることを確認）
+# 3. 写真自動判定を使う場合は、同じ画面で ANTHROPIC_API_KEY も設定
+#    （このyamlファイル自体には秘密情報を書かないこと）
+
+services:
+  - type: web
+    name: pipe-inventory
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn -w ${WEB_CONCURRENCY:-1} --timeout 60 -b 0.0.0.0:$PORT app:app
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.0
+      - key: DATABASE_URL
+        sync: false   # Neonなど外部の無料Postgresの接続文字列をダッシュボードで手動設定
+      - key: ANTHROPIC_API_KEY
+        sync: false   # 写真自動判定を使わない場合は未設定のままでOK
+
+# --- もしRender単体で完結させたい（Neonを使わない）場合はこちら ---
+# 下記のようにdiskを追加し、DATABASE_URLは設定しない（SQLiteが使われる）構成も可能ですが、
+# 永続ディスク分の費用（1GBで約$0.25/月）が別途かかります。
+#
+#     disk:
+#       name: pipe-inventory-data
+#       mountPath: /app/instance
+#       sizeGB: 1
