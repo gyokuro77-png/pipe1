@@ -59,6 +59,9 @@ class Item(db.Model):
     min_stock = db.Column(db.Integer)  # 発注目安（任意）
     note = db.Column(db.String(255))
     photo_path = db.Column(db.String(255))
+    # 手動並び替え用。未設定(None)の間は管種・口径から自動で並び順を決める。
+    # 長押しドラッグで並び替えると、そのカテゴリ内の全品目にここへ連番が入る。
+    sort_order = db.Column(db.Integer)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -88,6 +91,7 @@ class Item(db.Model):
             "photo_path": self.photo_path,
             "display_name": self.display_name(),
             "low_stock": bool(self.min_stock is not None and self.stock <= self.min_stock),
+            "sort_order": self.sort_order,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
         if with_recent_tx:

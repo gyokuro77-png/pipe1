@@ -5,6 +5,7 @@ Flask + SQLAlchemy によるバックエンド。社員間で共有して使う�
 import csv
 import io
 import os
+import re
 import threading
 import time as time_module
 import uuid
@@ -18,6 +19,49 @@ import backup
 import vision
 
 MASTER_KINDS = ("pipe_type", "fitting_shape", "diameter", "operator")
+
+
+def _diameter_sort_key(diameter_str):
+    """口径文字列(例: '100A', '75', '50A')から数値部分を取り出す。数値が無ければ0。"""
+    m = re.search(r"\d+(\.\d+)?", diameter_str or "")
+    return float(m.group()) if m else 0.0
+
+
+def _sort_items_for_display(items_list):
+    """管種でグループ化しつつ口径を大きい順に並べる。
+    そのカテゴリ内のいずれかの品目に手動並び順(sort_order)が設定されていれば、
+    そちらを優先する（長押しドラッグでの手動並び替え結果）。
+    """
+    manual_exists = any(i.sort_order is not None for i in items_list)
+    if manual_exists:
+        return sorted(
+            items_list,
+            key=lambda i: (
+                i.sort_order if i.sort_order is not None else 10 ** 9,
+                i.pipe_type,
+                -_diameter_sort_key(i.diameter),
+            ),
+        )
+    return sorted(
+        items_list,
+        key=lambda i: (i.pipe_type, -_diameter_sort_key(i.diameter), i.fitting_shape or ""),
+    )
+
+
+def _ensure_sort_order_column():
+    """items.sort_order列が無い既存DBに対して、後方互換のため自動でALTER TABLEする"""
+    from sqlalchemy import inspect, text
+
+    try:
+        inspector = inspect(db.engine)
+        if "items" not in inspector.get_table_names():
+            return
+        columns = [c["name"] for c in inspector.get_columns("items")]
+        if "sort_order" not in columns:
+            db.session.execute(text("ALTER TABLE items ADD COLUMN sort_order INTEGER"))
+            db.session.commit()
+    except Exception:
+        db.session.rollback()
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 # instance/ 配下にDBと写真をまとめておくことで、永続ディスクを使う場合は
@@ -108,6 +152,7 @@ def create_app():
 
     with app.app_context():
         db.create_all()
+        _ensure_sort_order_column()
         seed_defaults()
 
     register_routes(app)
@@ -260,11 +305,40 @@ def register_routes(app):
                     Item.note.like(like),
                 )
             )
-        items = q.order_by(Item.category, Item.pipe_type, Item.diameter).all()
-        result = [i.to_dict() for i in items]
+        items = q.all()
+        # 管種でグループ化しつつ口径を大きい順に自動整列（手動並び替え済みならそちらを優先）
+        pipes_sorted = _sort_items_for_display([i for i in items if i.category == "pipe"])
+        fittings_sorted = _sort_items_for_display([i for i in items if i.category == "fitting"])
+        result = [i.to_dict() for i in pipes_sorted + fittings_sorted]
         if low_stock == "1":
             result = [r for r in result if r["low_stock"]]
         return jsonify(result)
+
+    @app.route("/api/items/reorder", methods=["POST"])
+    def reorder_items():
+        """長押しドラッグで並び替えた結果を保存する。指定カテゴリ内の全品目に連番を振る"""
+        data = request.get_json(force=True)
+        category = data.get("category")
+        ordered_ids = data.get("ordered_ids") or []
+        if category not in ("pipe", "fitting"):
+            return jsonify({"error": "category は pipe または fitting を指定してください"}), 400
+        for idx, item_id in enumerate(ordered_ids):
+            item = Item.query.get(item_id)
+            if item and item.category == category:
+                item.sort_order = idx
+        db.session.commit()
+        return jsonify({"ok": True})
+
+    @app.route("/api/items/reset-order", methods=["POST"])
+    def reset_order():
+        """手動並び替えを解除し、自動並び替え（管種・口径順）に戻す"""
+        data = request.get_json(force=True)
+        category = data.get("category")
+        if category not in ("pipe", "fitting"):
+            return jsonify({"error": "category は pipe または fitting を指定してください"}), 400
+        Item.query.filter_by(category=category).update({"sort_order": None})
+        db.session.commit()
+        return jsonify({"ok": True})
 
     @app.route("/api/items/<int:item_id>", methods=["GET"])
     def get_item(item_id):

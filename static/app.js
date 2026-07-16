@@ -103,10 +103,21 @@ function renderMain() {
   const pipes = state.items.filter((i) => i.category === "pipe");
   const fittings = state.items.filter((i) => i.category === "fitting");
 
+  // 検索・場所・在庫少フィルタが何もかかっていない時だけ、長押しドラッグでの並び替えを許可する
+  // （絞り込んだ一部だけの並び替えは全体の並び順として意味を持たないため）
+  const reorderable = !state.filters.q && !state.filters.location_id && !state.filters.low_stock;
+
   const listHtml = (arr) =>
     arr.length
-      ? arr.map(itemCardHtml).join("")
+      ? arr.map((item) => itemCardHtml(item, reorderable)).join("")
       : `<div class="empty-state">該当する在庫がありません</div>`;
+
+  const sectionHtml = (title, category, arr) => `
+    <div class="section-title d-flex justify-content-between align-items-center">
+      <span>${title}</span>
+      ${reorderable ? `<button class="btn btn-sm btn-link text-muted p-0" data-action="reset-order" data-category="${category}">並び替えをリセット</button>` : ""}
+    </div>
+    <div id="${category}List">${listHtml(arr)}</div>`;
 
   $app.innerHTML = `
     <div class="filter-bar">
@@ -129,10 +140,11 @@ function renderMain() {
         <input class="form-check-input" type="checkbox" id="lowStockOnly" ${state.filters.low_stock ? "checked" : ""}>
         <label class="form-check-label small" for="lowStockOnly">在庫が発注目安以下の品目のみ表示</label>
       </div>
+      ${reorderable ? `<div class="small text-muted mt-2">💡 各品目左端の「⠿」を長押ししてドラッグすると、並び順を手動で変更できます</div>` : ""}
     </div>
 
-    ${!state.filters.category || state.filters.category === "pipe" ? `<div class="section-title">パイプ（直管）</div>${listHtml(pipes)}` : ""}
-    ${!state.filters.category || state.filters.category === "fitting" ? `<div class="section-title">継手</div>${listHtml(fittings)}` : ""}
+    ${!state.filters.category || state.filters.category === "pipe" ? sectionHtml("パイプ（直管）", "pipe", pipes) : ""}
+    ${!state.filters.category || state.filters.category === "fitting" ? sectionHtml("継手", "fitting", fittings) : ""}
   `;
 
   document.getElementById("searchBox").addEventListener("input", debounce((e) => {
@@ -147,13 +159,22 @@ function renderMain() {
     state.filters.low_stock = e.target.checked;
     loadItems();
   });
+
+  if (reorderable) {
+    const pipeList = document.getElementById("pipeList");
+    const fittingList = document.getElementById("fittingList");
+    if (pipeList) initDragReorder(pipeList, "pipe");
+    if (fittingList) initDragReorder(fittingList, "fitting");
+  }
 }
 
-function itemCardHtml(item) {
+function itemCardHtml(item, reorderable) {
   const locBadge = item.location_name ? `<span class="badge badge-loc">${esc(item.location_name)}</span>` : `<span class="badge bg-light text-muted">場所未設定</span>`;
   const stockClass = item.low_stock ? "stock-low" : "";
+  const handleHtml = reorderable ? `<div class="drag-handle" title="長押しでドラッグして並び替え">⠿</div>` : "";
   return `
     <div class="item-card" data-id="${item.id}">
+      ${handleHtml}
       <div class="item-info" data-action="open-detail" data-id="${item.id}">
         <div class="item-name">${esc(item.display_name)}</div>
         <div class="item-meta">${locBadge} ${item.note ? "・" + esc(item.note) : ""}</div>
@@ -164,6 +185,79 @@ function itemCardHtml(item) {
         <button class="btn btn-outline-success" data-action="quick-add" data-id="${item.id}" title="追加">＋</button>
       </div>
     </div>`;
+}
+
+// ---------------- 長押しドラッグによる手動並び替え ----------------
+function initDragReorder(container, category) {
+  if (!container) return;
+
+  container.querySelectorAll(".drag-handle").forEach((handle) => {
+    handle.addEventListener("pointerdown", (e) => {
+      const card = handle.closest(".item-card");
+      if (!card) return;
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let dragStarted = false;
+      let draggingEl = null;
+
+      const longPressTimer = setTimeout(() => {
+        dragStarted = true;
+        draggingEl = card;
+        card.classList.add("card-dragging");
+        try {
+          handle.setPointerCapture(e.pointerId);
+        } catch (err) {
+          // ignore
+        }
+      }, 450);
+
+      const onMove = (ev) => {
+        if (!dragStarted) {
+          if (Math.abs(ev.clientY - startY) > 12 || Math.abs(ev.clientX - startX) > 12) {
+            clearTimeout(longPressTimer);
+          }
+          return;
+        }
+        ev.preventDefault();
+        const cards = Array.from(container.querySelectorAll(".item-card")).filter((c) => c !== draggingEl);
+        const y = ev.clientY;
+        for (const sibling of cards) {
+          const rect = sibling.getBoundingClientRect();
+          const midpoint = rect.top + rect.height / 2;
+          if (y < midpoint) {
+            if (sibling.previousElementSibling !== draggingEl) {
+              container.insertBefore(draggingEl, sibling);
+            }
+            return;
+          }
+        }
+        // どのカードより下まで来た場合は末尾へ
+        if (container.lastElementChild !== draggingEl) {
+          container.appendChild(draggingEl);
+        }
+      };
+
+      const onUp = async () => {
+        clearTimeout(longPressTimer);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        if (dragStarted && draggingEl) {
+          draggingEl.classList.remove("card-dragging");
+          const orderedIds = Array.from(container.querySelectorAll(".item-card")).map((c) => parseInt(c.dataset.id));
+          try {
+            await apiPost("/api/items/reorder", { category, ordered_ids: orderedIds });
+            toast("並び順を保存しました");
+          } catch (err) {
+            toast(err.message, true);
+          }
+        }
+      };
+
+      window.addEventListener("pointermove", onMove, { passive: false });
+      window.addEventListener("pointerup", onUp);
+    });
+  });
 }
 
 function esc(s) {
@@ -194,6 +288,15 @@ document.addEventListener("click", (e) => {
     openTxModal(findItem(id), "add");
   } else if (action === "open-detail") {
     openItemDetail(findItem(id));
+  } else if (action === "reset-order") {
+    const category = t.dataset.category;
+    if (!confirm("並び順を管種・口径順の自動並び替えに戻します。よろしいですか？")) return;
+    apiPost("/api/items/reset-order", { category })
+      .then(() => {
+        toast("自動並び替えに戻しました");
+        loadItems();
+      })
+      .catch((err) => toast(err.message, true));
   } else if (action === "back-to-main") {
     loadItems();
   } else if (action === "add-master") {
